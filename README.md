@@ -1,31 +1,16 @@
 # Chrome Profile Manager – öffentliche Weltdaten
 
-Der bisherige Datensammler läuft unabhängig vom Desktop-Programm auf einem öffentlichen
-GitHub-Standard-Runner. Es werden keine kostenpflichtigen Runner, Actions-Artefakte,
-Caches oder externen Cloud-Dienste verwendet. Der Manager-Quellcode bleibt privat.
+Der Windows-Server erfasst die öffentlichen Daten für **de258**. Die geplante Aufgabe prüft alle fünf Minuten, ob ein neuer Stundenabruf fällig ist.
 
-Die Erfassung für **de258** ist stündlich zur Minute 37 geplant. GitHub kann geplante
-Läufe verzögern oder auslassen. Der letzte vollständige Stand bleibt dann erhalten.
-Eine separate persistente Reservierung verhindert schnelle Wiederholungsabrufe nach
-fehlgeschlagenen oder abgebrochenen Jobs. Neue Daten werden erst nach Prüfung und
-erfolgreichem Upload über `feeds/de258.json` freigegeben.
+## Automatische Reserve
 
-## Windows Server als Sammler
+Der [GitHub-Zeitplan](https://github.com/mcdegi/chrome-profile-manager-worlddata/actions/workflows/collect.yml) prüft zur Minute 07, 22, 37 und 52 jeder Stunde das Alter des letzten veröffentlichten Datenstands. GitHub kann geplante Läufe verzögern. Sobald der Stand **älter als zwei Stunden** ist, darf die Reserve übernehmen. Für die nächste Prüfung zählt wieder die Zeit des letzten veröffentlichten Stands. Die Zuständigkeit des Windows-Servers bleibt erhalten.
 
-Das [Serverpaket 0.2.14](https://github.com/mcdegi/chrome-profile-manager-worlddata/releases/tag/server-v0.2.14)
-ist fuer Windows x64, PowerShell 5.1 und .NET Framework 4.8+ vorbereitet.
-[Einrichtung](server/README.txt): Paket nach C:\DSHub-Weltdaten entpacken,
-Initialize ausfuehren und nur ServerPublicKey.xml fuer den separaten
-verschluesselten Datenschluesseltransfer weitergeben. Keine privaten Schluessel,
-GitHub-Tokens oder Windows-Kennwoerter veroeffentlichen.
+Alle Sammler beachten dieselbe Abrufsperre in `feeds/de258-attempt.json`. Auch nach einem Fehler gilt mindestens eine Stunde Abstand. Die Reserve prüft das signierte Vorgängerpaket und die Sperre vor jedem Abruf. Erst nach Prüfung des neuen Pakets und der hochgeladenen Dateien aktualisiert sie `feeds/de258.json`. Ein manueller Lauf prüft bei frischem Stand das signierte Paket ohne weitere Spielserver-Abfrage.
 
-Die Uebergabe erfolgt erst nach einem erfolgreichen Server-Probelauf mit
--ClaimServer. Bis dahin bleibt der bisherige GitHub-Zeitplan aktiv. Danach
-verhindert feeds/de258-host.json weitere Spielserver-Abfragen durch GitHub.
-Die Windows-Aufgabe prueft alle fuenf Minuten; neue Originaldaten werden
-hoechstens einmal je voller Stunde geladen. Sie laeuft auch ohne RDP-Sitzung.
-Ein dauerhaft erreichbarer vorhandener Server ist erforderlich. Es werden keine
-zusaetzlichen kostenpflichtigen Cloud-Dienste eingerichtet.
+## Windows-Server
+
+Das [Serverpaket 0.2.14](https://github.com/mcdegi/chrome-profile-manager-worlddata/releases/tag/server-v0.2.14) ist für Windows x64, PowerShell 5.1 und .NET Framework 4.8+ vorgesehen. Die Anleitung zur [Einrichtung](server/README.txt) beschreibt den verschlüsselten Schlüsseltransfer. Die Besitzmarkierung `feeds/de258-host.json` bleibt für den Windows-Server gesetzt. Der GitHub-Zeitplan bleibt als Reserve aktiviert.
 
 Der Collector 0.2.14 verarbeitet nicht atomare angezeigte Dorfzahlen konservativ
 anhand der tatsaechlichen Dorfbesitzer. Unsichere Neustarts bleiben offen;

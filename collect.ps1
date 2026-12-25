@@ -63,54 +63,68 @@ function ManifestFromEnvelope([string]$Text) {
     return ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($envelope.Manifest)) | ConvertFrom-Json)
 }
 
-$hostEntry = Get-ContentFile 'feeds/de258-host.json' $true
-if ($hostEntry -and ((From-ContentFile $hostEntry) | ConvertFrom-Json).Kind -eq 'server') {
-    'Collection belongs to Windows Server; GitHub scheduler does not fetch world data.' | Add-Content $env:GITHUB_STEP_SUMMARY
-    exit 0
+. (Join-Path $PSScriptRoot 'reserve.ps1')
+$thresholdHours = 2
+function Write-ReserveStatus([string]$Message) {
+    Write-Host $Message
+    $Message | Add-Content $env:GITHUB_STEP_SUMMARY
 }
-
-Download "https://github.com/$repository/releases/download/$collectorTag/collector.exe" $exe 16777216
-if ((Get-FileHash -LiteralPath $exe).Hash -ne $collectorSha256) { throw 'Collector checksum mismatch.' }
+$hostEntry = Get-ContentFile 'feeds/de258-host.json'
+if (((From-ContentFile $hostEntry) | ConvertFrom-Json).Kind -ne 'server') { throw 'Server ownership changed.' }
 $feedEntry = Get-ContentFile 'feeds/de258.json'
 $feedText = From-ContentFile $feedEntry
 $manifest = ManifestFromEnvelope $feedText
-if ($manifest.World -ne 'de258' -or $manifest.Tag -notmatch '^de258-\d{8}T\d{6}Z$') { throw 'Invalid world metadata.' }
+$attemptEntry = Get-ContentFile 'feeds/de258-attempt.json'
+$attempt = (From-ContentFile $attemptEntry) | ConvertFrom-Json
+$decision = Get-ReserveDecision $manifest $attempt ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) $thresholdHours
+Write-ReserveStatus "de258 reserve: $decision. Latest capture $($manifest.Tag). Threshold $thresholdHours h."
+# A manual check validates the signed previous bundle even when no fetch is due.
+if ($decision -ne 'due' -and $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { exit 0 }
+Download "https://github.com/$repository/releases/download/$collectorTag/collector.exe" $exe 16777216
+if ((Get-FileHash -LiteralPath $exe).Hash -ne $collectorSha256) { throw 'Collector checksum mismatch.' }
 $feed = Join-Path $toolRoot 'previous.json'
 $bundle = Join-Path $toolRoot 'previous.zip'
 [IO.File]::WriteAllText($feed, $feedText, [Text.UTF8Encoding]::new($false))
 Download "https://github.com/$repository/releases/download/$($manifest.Tag)/worlddata.zip" $bundle 67108864
 if ((Invoke-Collector @('--worlddata-cloud','restore',$bundle,$state,$feed)) -ne 0) { throw 'Previous signed state cannot be restored.' }
 
-# Persist the reservation independently of the dataset. A failed or cancelled
-# collection must not reset its hourly game-server cooldown on the next runner.
-$attemptEntry = Get-ContentFile 'feeds/de258-attempt.json' $true
-$nextDue = [DateTimeOffset]::MinValue
-if ($attemptEntry) {
-    $attempt = (From-ContentFile $attemptEntry) | ConvertFrom-Json
-    $stamp = if ($attempt.CompletedUtc) { [long]$attempt.CompletedUtc } else { [long]$attempt.ReservedUntilUtc }
-    if ($stamp -le 0) { throw 'Damaged persistent reservation.' }
-    $nextDue = [DateTimeOffset]::FromUnixTimeSeconds($stamp).AddHours(1)
-}
+Write-ReserveStatus 'Signature and previous bundle verified.'
+if ($decision -ne 'due') { Write-ReserveStatus 'No game-server requests needed.'; exit 0 }
+if (!$env:CPM_WORLDDATA_SIGNING_KEY) { throw 'Signing is not available.' }
+# Recheck all three entries after the download, then claim the exact attempt SHA.
 foreach ($name in @('maps.attempt','conquests.attempt')) {
     $ticks = [long][IO.File]::ReadAllText((Join-Path $state "WorldData/de258/$name"))
     $due = [DateTimeOffset]::new($ticks,[TimeSpan]::Zero).AddHours(1)
-    if ($due -gt $nextDue) { $nextDue = $due }
+    if ($due -gt [DateTimeOffset]::UtcNow) { Write-ReserveStatus 'Source cooldown active.'; exit 0 }
 }
-$wait = $nextDue - [DateTimeOffset]::UtcNow
-if ($wait.TotalMinutes -gt 15) { 'The last reservation is still current; existing dataset retained.' | Add-Content $env:GITHUB_STEP_SUMMARY; exit 0 }
-if ($wait.TotalSeconds -gt 0) { Start-Sleep -Seconds ([Math]::Ceiling($wait.TotalSeconds) + 1) }
+if ((Get-ContentFile 'feeds/de258-host.json').sha -ne $hostEntry.sha -or
+    (Get-ContentFile 'feeds/de258.json').sha -ne $feedEntry.sha -or
+    (Get-ContentFile 'feeds/de258-attempt.json').sha -ne $attemptEntry.sha) {
+    Write-ReserveStatus 'Another publisher took over.'
+    exit 0
+}
 $reservation = @{AttemptedUtc=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); ReservedUntilUtc=[DateTimeOffset]::UtcNow.AddMinutes(10).ToUnixTimeSeconds(); CompletedUtc=$null}
-Put-ContentFile 'feeds/de258-attempt.json' ($reservation | ConvertTo-Json -Compress) 'Reserve hourly de258 collection' $attemptEntry
-try { $exit = Invoke-Collector @('--worlddata-cloud','collect',$state,$output) }
+Put-ContentFile 'feeds/de258-attempt.json' ($reservation | ConvertTo-Json -Compress) 'Reserve de258 backup collection' $attemptEntry
+$claim = Get-ContentFile 'feeds/de258-attempt.json'
+$owner = (From-ContentFile $claim) | ConvertFrom-Json
+if ($owner.AttemptedUtc -ne $reservation.AttemptedUtc -or $owner.CompletedUtc) { throw 'Reservation superseded.' }
+try {
+    if ((Get-ContentFile 'feeds/de258.json').sha -ne $feedEntry.sha) { Write-ReserveStatus 'Capture changed.'; exit 0 }
+    $exit = Invoke-Collector @('--worlddata-cloud','collect',$state,$output)
+}
 finally {
     $reservation.CompletedUtc = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    Put-ContentFile 'feeds/de258-attempt.json' ($reservation | ConvertTo-Json -Compress) 'Complete de258 collection attempt' (Get-ContentFile 'feeds/de258-attempt.json')
+    Put-ContentFile 'feeds/de258-attempt.json' ($reservation | ConvertTo-Json -Compress) 'Complete de258 backup attempt' $claim
 }
-if ($exit -eq 3) { 'No newer complete world snapshot; existing dataset retained.' | Add-Content $env:GITHUB_STEP_SUMMARY; exit 0 }
+if ($exit -eq 3) { throw 'No newer complete snapshot. Last signed capture retained.' }
 if ($exit -ne 0) { throw 'World data collection failed; previous signed data remains available.' }
 $nextFeed = [IO.File]::ReadAllText((Join-Path $output 'de258.json'))
 $next = ManifestFromEnvelope $nextFeed
 if ($next.CapturedUtc -le $manifest.CapturedUtc) { throw 'Collector did not produce a newer capture.' }
+$restored = Join-Path $toolRoot 'check'
+if ((Invoke-Collector @('--worlddata-cloud','restore',(Join-Path $output 'worlddata.zip'),$restored,(Join-Path $output 'de258.json'))) -ne 0) { throw 'Signed output verification failed.' }
+if ((Get-FileHash (Join-Path $output 'player-starts.csv')).Hash -ne (Get-FileHash (Join-Path $restored 'WorldData/de258/player-starts.csv')).Hash -or
+    [IO.File]::ReadAllText((Join-Path $output 'manifest.json')) -cne [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($nextFeed | ConvertFrom-Json).Manifest))) { throw 'Standalone file mismatch.' }
 $assets = @('worlddata.zip','player-starts.csv','de258.json','manifest.json') | ForEach-Object { Join-Path $output $_ }
 $notes = Join-Path $output 'notes.txt'
 "de258 public world data. Capture UTC: $([DateTimeOffset]::FromUnixTimeSeconds($next.CapturedUtc).ToString('o')). CSV: player_id,timestamp (Unix seconds UTC). Full signed state; no manager settings or credentials." | Set-Content -LiteralPath $notes -Encoding UTF8
@@ -120,10 +134,11 @@ $verify = Join-Path $toolRoot 'verify'; New-Item -ItemType Directory -Path $veri
 & gh release download $next.Tag --repo $repository --dir $verify
 if ($LASTEXITCODE -ne 0) { throw 'Draft download failed.' }
 foreach ($asset in $assets) { if ((Get-FileHash -LiteralPath $asset).Hash -ne (Get-FileHash -LiteralPath (Join-Path $verify ([IO.Path]::GetFileName($asset)))).Hash) { throw 'Uploaded file mismatch.' } }
+if ((Get-ContentFile 'feeds/de258.json').sha -ne $feedEntry.sha) { throw 'A different capture is already published.' }
 & gh release edit $next.Tag --repo $repository --draft=false --latest
 if ($LASTEXITCODE -ne 0) { throw 'Draft publication failed.' }
 $current = Get-ContentFile 'feeds/de258.json'
-if ((ManifestFromEnvelope (From-ContentFile $current)).CapturedUtc -gt $next.CapturedUtc) { throw 'A newer pointer already exists; refusing rollback.' }
+if ($current.sha -ne $feedEntry.sha) { throw 'Pointer changed. Refusing rollback.' }
 Put-ContentFile 'feeds/de258.json' $nextFeed "Publish de258 $($next.Tag)" $current
 
 $all = @(); $page = 1

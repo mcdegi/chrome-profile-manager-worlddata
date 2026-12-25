@@ -1,7 +1,7 @@
-name: Hourly de258 world data
+name: de258 world data reserve
 on:
   schedule:
-    - cron: '37 * * * *'
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 permissions:
   contents: write
@@ -10,10 +10,16 @@ concurrency:
   cancel-in-progress: false
 jobs:
   collect:
+    if: github.repository == 'mcdegi/chrome-profile-manager-worlddata' && github.ref == 'refs/heads/main'
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check reserve thresholds
+        shell: pwsh
+        run: ./test-reserve.ps1
       - name: Collect, validate and publish
         shell: pwsh
         env:

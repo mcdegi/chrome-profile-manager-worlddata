@@ -49,9 +49,9 @@ Das Paket enthaelt keine Zugangsdaten, privaten Schluessel oder Browserprofile.
    Bei Fehlern logs\<UTC-Datum>.log pruefen; vorhandene Daten nicht loeschen.
 
    Nach erfolgreicher Veroeffentlichung setzt -ClaimServer die Besitzmarkierung
-   feeds/de258-host.json. Der angepasste GitHub-Workflow macht dann keine eigenen
-   Spielserver-Abfragen mehr. Der Betreiber deaktiviert danach den GitHub-
-   Zeitplan. Der Manager liest dieselben signierten Downloads wie bisher.
+   feeds/de258-host.json. Den GitHub-Zeitplan als Reserve aktiviert lassen.
+   Er darf erst bei einem Datenstand aelter als zwei Stunden und nach Ablauf
+   der gemeinsamen Abrufsperre einspringen. Der Manager liest denselben Feed.
 
 6. Aufgabe erst nach erfolgreichem Probelauf aktivieren:
 
